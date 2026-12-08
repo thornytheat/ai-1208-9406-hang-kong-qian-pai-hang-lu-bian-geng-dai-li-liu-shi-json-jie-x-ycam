@@ -1,0 +1,39 @@
+{
+  "service_name": "flight_dispatch_stream",
+  "ring_buffer": {
+    "max_flight_bytes": 65536,
+    "max_total_bytes": 524288,
+    "high_watermark_ratio": 0.75,
+    "low_watermark_ratio": 0.40
+  },
+  "json_cursor": {
+    "max_depth": 12,
+    "max_token_bytes": 16384
+  },
+  "default_fuel_policies": [
+    {
+      "aircraft_type": "A320NEO",
+      "min_contingency_ratio": 0.05,
+      "min_final_reserve_kg": 1100.0,
+      "min_extra_margin_kg": 250.0,
+      "max_block_fuel_kg": 19500.0,
+      "min_runway_length_m": 2800
+    },
+    {
+      "aircraft_type": "B738",
+      "min_contingency_ratio": 0.05,
+      "min_final_reserve_kg": 1150.0,
+      "min_extra_margin_kg": 300.0,
+      "max_block_fuel_kg": 20800.0,
+      "min_runway_length_m": 2900
+    },
+    {
+      "aircraft_type": "A359",
+      "min_contingency_ratio": 0.05,
+      "min_final_reserve_kg": 2600.0,
+      "min_extra_margin_kg": 600.0,
+      "max_block_fuel_kg": 110000.0,
+      "min_runway_length_m": 3200
+    }
+  ]
+}

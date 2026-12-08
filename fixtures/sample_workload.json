@@ -1,0 +1,66 @@
+{
+  "release": {
+    "release_id": "REL-20261208-CA1831",
+    "flight_no": "CA1831",
+    "aircraft_type": "A320NEO",
+    "dispatcher_id": "DISP-PEK-07"
+  },
+  "amendments": [
+    {
+      "amendment_id": "AMD-CA1831-001",
+      "flight_no": "CA1831",
+      "policy_version": 1,
+      "leg_amendment": {
+        "origin": "ZBAA",
+        "destination": "ZSSS",
+        "flight_level": 351,
+        "trip_fuel_kg": 4850.0,
+        "contingency_fuel_kg": 290.0,
+        "alternate_fuel_kg": 1450.0,
+        "final_reserve_kg": 1150.0,
+        "taxi_fuel_kg": 220.0,
+        "block_fuel_kg": 8400.0,
+        "reason": "航路对流云团绕飞，改航至\"东线备选航路\"并核验备降场"
+      },
+      "waypoints": [
+        {"code": "PANKI", "lat": 38.45, "lon": 117.12, "fl": 351, "eto_min": 28},
+        {"code": "DOGAR", "lat": 35.10, "lon": 119.34, "fl": 351, "eto_min": 64},
+        {"code": "SASAN", "lat": 31.82, "lon": 121.05, "fl": 290, "eto_min": 98}
+      ],
+      "alternate": {
+        "icao": "ZSHC",
+        "name": "杭州萧山国际机场备降场",
+        "min_weather_ok": true,
+        "runway_length_m": 3600
+      }
+    },
+    {
+      "amendment_id": "AMD-CA1831-002",
+      "flight_no": "CA1831",
+      "policy_version": 1,
+      "leg_amendment": {
+        "origin": "ZBAA",
+        "destination": "ZSSS",
+        "flight_level": 331,
+        "trip_fuel_kg": 5120.0,
+        "contingency_fuel_kg": 310.0,
+        "alternate_fuel_kg": 1520.0,
+        "final_reserve_kg": 1180.0,
+        "taxi_fuel_kg": 220.0,
+        "block_fuel_kg": 8900.0,
+        "reason": "高度层下调至FL331避开颠簸区，备降场切换至浦东备用跑道"
+      },
+      "waypoints": [
+        {"code": "PANKI", "lat": 38.45, "lon": 117.12, "fl": 331, "eto_min": 29},
+        {"code": "BOKOD", "lat": 34.72, "lon": 119.88, "fl": 331, "eto_min": 67},
+        {"code": "AND", "lat": 31.40, "lon": 121.35, "fl": 270, "eto_min": 103}
+      ],
+      "alternate": {
+        "icao": "ZSPD",
+        "name": "上海浦东国际机场备降场",
+        "min_weather_ok": true,
+        "runway_length_m": 4000
+      }
+    }
+  ]
+}
