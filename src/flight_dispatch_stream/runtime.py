@@ -153,10 +153,21 @@ class FlightDispatchRuntime:
         max_block_fuel_kg: float,
         min_runway_length_m: int,
         updated_by: str = "dispatcher",
-        upgrade_active_releases: bool = True,
+        upgrade_active_releases: bool = False,
+        failure_hook: Optional[Any] = None,
     ) -> Tuple[FuelPolicyRecord, List[str]]:
+        """Publish a new fuel policy version.
+
+        Acceptance boundary: a release is pinned to the policy version effective at the moment it
+        was created (``bound_policy_version``). Publishing a new version therefore does NOT rebind
+        already-accepted in-flight releases by default — they keep adjudicating (and getting
+        released) under the old rules, while newly created releases bind the new version and are
+        immediately blocked when their fuel figures fail it. Pass ``upgrade_active_releases=True``
+        for an explicit, atomic batch rebind; any failure rolls the whole publish back and leaves
+        every release on its original binding, so the same batch of flights can keep ingesting.
+        """
         with self._lock:
-            policy = self._store.publish_fuel_policy(
+            policy, upgraded_ids = self._store.publish_fuel_policy_atomic(
                 aircraft_type=aircraft_type,
                 min_contingency_ratio=min_contingency_ratio,
                 min_final_reserve_kg=min_final_reserve_kg,
@@ -164,18 +175,16 @@ class FlightDispatchRuntime:
                 max_block_fuel_kg=max_block_fuel_kg,
                 min_runway_length_m=min_runway_length_m,
                 updated_by=updated_by,
+                upgrade_active_releases=upgrade_active_releases,
+                failure_hook=failure_hook,
             )
-            upgraded_ids: List[str] = []
             if upgrade_active_releases:
-                for rel in self._store.list_releases():
-                    if rel.aircraft_type == policy.aircraft_type and rel.status == ReleaseStatus.ACTIVE:
-                        updated_rel = self._store.upgrade_release_policy(
-                            release_id=rel.release_id,
-                            new_policy_version=policy.policy_version,
-                            expected_revision=rel.revision,
-                        )
-                        self._sync_session_binding(updated_rel, policy)
-                        upgraded_ids.append(updated_rel.release_id)
+                for release_id in upgraded_ids:
+                    updated_rel = self._store.get_release(release_id)
+                    rebound_policy = self._store.get_fuel_policy(
+                        updated_rel.aircraft_type, updated_rel.bound_policy_version
+                    )
+                    self._sync_session_binding(updated_rel, rebound_policy)
             return policy, upgraded_ids
 
     def create_release(

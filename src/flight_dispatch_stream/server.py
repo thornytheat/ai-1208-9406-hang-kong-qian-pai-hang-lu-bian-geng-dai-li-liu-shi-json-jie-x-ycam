@@ -116,7 +116,7 @@ class DispatchRequestHandler(BaseHTTPRequestHandler):
                 max_block_fuel_kg=float(body["max_block_fuel_kg"]),
                 min_runway_length_m=int(body["min_runway_length_m"]),
                 updated_by=str(body.get("updated_by", "api_user")),
-                upgrade_active_releases=bool(body.get("upgrade_active_releases", True)),
+                upgrade_active_releases=bool(body.get("upgrade_active_releases", False)),
             )
         except (TypeError, ValueError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_PARAMS", "message": str(exc)})
@@ -293,6 +293,7 @@ class DispatchRequestHandler(BaseHTTPRequestHandler):
             StoreErrorCode.RELEASE_ABORTED,
             StoreErrorCode.STALE_POLICY_VERSION,
             StoreErrorCode.IDEMPOTENT_CONFLICT,
+            StoreErrorCode.POLICY_PUBLISH_ROLLED_BACK,
         ):
             status = HTTPStatus.CONFLICT
         else:

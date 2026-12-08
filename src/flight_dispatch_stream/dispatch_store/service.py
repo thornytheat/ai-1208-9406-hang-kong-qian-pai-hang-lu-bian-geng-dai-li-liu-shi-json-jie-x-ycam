@@ -4,7 +4,7 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from flight_dispatch_stream.dispatch_store.contracts import (
     AuditLogEntry,
@@ -140,17 +140,14 @@ class DispatchStore:
         min_runway_length_m: int,
         updated_by: str = "system",
     ) -> FuelPolicyRecord:
-        ac = aircraft_type.strip().upper()
-        if not ac or min_contingency_ratio < 0.0 or min_final_reserve_kg <= 0.0:
-            raise DispatchStoreError(
-                StoreErrorCode.INVALID_POLICY_PARAMS,
-                "Invalid aircraft type or fuel reserve parameters",
-            )
-        if min_extra_margin_kg < 0.0 or max_block_fuel_kg <= min_final_reserve_kg or min_runway_length_m < 1000:
-            raise DispatchStoreError(
-                StoreErrorCode.INVALID_POLICY_PARAMS,
-                "Invalid margin, block fuel ceiling, or runway length parameters",
-            )
+        ac = self._validate_policy_params(
+            aircraft_type,
+            min_contingency_ratio,
+            min_final_reserve_kg,
+            min_extra_margin_kg,
+            max_block_fuel_kg,
+            min_runway_length_m,
+        )
 
         now = _utc_now()
         with self._lock:
@@ -202,6 +199,149 @@ class DispatchStore:
                 updated_by=updated_by,
                 created_at=now,
             )
+
+    def _validate_policy_params(
+        self,
+        aircraft_type: str,
+        min_contingency_ratio: float,
+        min_final_reserve_kg: float,
+        min_extra_margin_kg: float,
+        max_block_fuel_kg: float,
+        min_runway_length_m: int,
+    ) -> str:
+        ac = aircraft_type.strip().upper()
+        if not ac or min_contingency_ratio < 0.0 or min_final_reserve_kg <= 0.0:
+            raise DispatchStoreError(
+                StoreErrorCode.INVALID_POLICY_PARAMS,
+                "Invalid aircraft type or fuel reserve parameters",
+            )
+        if min_extra_margin_kg < 0.0 or max_block_fuel_kg <= min_final_reserve_kg or min_runway_length_m < 1000:
+            raise DispatchStoreError(
+                StoreErrorCode.INVALID_POLICY_PARAMS,
+                "Invalid margin, block fuel ceiling, or runway length parameters",
+            )
+        return ac
+
+    def publish_fuel_policy_atomic(
+        self,
+        aircraft_type: str,
+        min_contingency_ratio: float,
+        min_final_reserve_kg: float,
+        min_extra_margin_kg: float,
+        max_block_fuel_kg: float,
+        min_runway_length_m: int,
+        updated_by: str = "system",
+        upgrade_active_releases: bool = False,
+        failure_hook: Optional[Callable[[int], None]] = None,
+    ) -> Tuple[FuelPolicyRecord, List[str]]:
+        """Publish a new policy version and optionally rebind ACTIVE releases in ONE transaction.
+
+        Acceptance boundary semantics: by default ``upgrade_active_releases`` is False, so releases
+        already accepted (created) before the upgrade keep their bound policy version and keep being
+        adjudicated under the old rules. Any error — including an injected ``failure_hook`` failure
+        during the upgrade phase — rolls back the whole transaction, leaving the original policy
+        versions and release bindings untouched.
+        """
+        ac = self._validate_policy_params(
+            aircraft_type,
+            min_contingency_ratio,
+            min_final_reserve_kg,
+            min_extra_margin_kg,
+            max_block_fuel_kg,
+            min_runway_length_m,
+        )
+        now = _utc_now()
+        upgraded_ids: List[str] = []
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = self._conn.execute(
+                    "SELECT COALESCE(MAX(policy_version), 0) AS max_ver FROM fuel_policies WHERE aircraft_type = ?",
+                    (ac,),
+                ).fetchone()
+                next_ver = int(row["max_ver"]) + 1
+                self._conn.execute(
+                    """
+                    INSERT INTO fuel_policies (
+                        aircraft_type, policy_version, min_contingency_ratio,
+                        min_final_reserve_kg, min_extra_margin_kg, max_block_fuel_kg,
+                        min_runway_length_m, updated_by, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ac,
+                        next_ver,
+                        min_contingency_ratio,
+                        min_final_reserve_kg,
+                        min_extra_margin_kg,
+                        max_block_fuel_kg,
+                        min_runway_length_m,
+                        updated_by,
+                        now,
+                    ),
+                )
+                self._write_audit_tx(
+                    None,
+                    "POLICY_PUBLISHED",
+                    {"aircraft_type": ac, "policy_version": next_ver, "updated_by": updated_by},
+                    now,
+                )
+
+                if upgrade_active_releases:
+                    active_rows = self._conn.execute(
+                        """
+                        SELECT * FROM flight_releases
+                        WHERE aircraft_type = ? AND status = ?
+                        ORDER BY release_id ASC
+                        """,
+                        (ac, ReleaseStatus.ACTIVE.value),
+                    ).fetchall()
+                    for rel_row in active_rows:
+                        rid = rel_row["release_id"]
+                        if failure_hook is not None:
+                            failure_hook(rid)
+                        current_rev = int(rel_row["revision"])
+                        self._conn.execute(
+                            """
+                            UPDATE flight_releases
+                            SET bound_policy_version = ?, revision = ?, updated_at = ?
+                            WHERE release_id = ? AND revision = ?
+                            """,
+                            (next_ver, current_rev + 1, now, rid, current_rev),
+                        )
+                        upgraded_ids.append(rid)
+                        self._write_audit_tx(
+                            rid,
+                            "RELEASE_POLICY_UPGRADED",
+                            {
+                                "old_policy_version": int(rel_row["bound_policy_version"]),
+                                "new_policy_version": next_ver,
+                                "revision": current_rev + 1,
+                            },
+                            now,
+                        )
+
+                self._conn.execute("COMMIT;")
+            except Exception as exc:
+                self._conn.execute("ROLLBACK;")
+                if isinstance(exc, DispatchStoreError):
+                    raise
+                raise DispatchStoreError(
+                    StoreErrorCode.POLICY_PUBLISH_ROLLED_BACK,
+                    f"Policy publish for {ac} failed and was rolled back: {exc}",
+                ) from exc
+            policy = FuelPolicyRecord(
+                aircraft_type=ac,
+                policy_version=next_ver,
+                min_contingency_ratio=min_contingency_ratio,
+                min_final_reserve_kg=min_final_reserve_kg,
+                min_extra_margin_kg=min_extra_margin_kg,
+                max_block_fuel_kg=max_block_fuel_kg,
+                min_runway_length_m=min_runway_length_m,
+                updated_by=updated_by,
+                created_at=now,
+            )
+            return policy, upgraded_ids
 
     def get_fuel_policy(
         self,

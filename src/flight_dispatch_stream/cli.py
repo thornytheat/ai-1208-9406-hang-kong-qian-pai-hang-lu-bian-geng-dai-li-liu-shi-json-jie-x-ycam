@@ -17,18 +17,21 @@ def run_demo() -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="fds_demo_") as tmp_dir:
         runtime = FlightDispatchRuntime(data_dir=Path(tmp_dir))
         try:
+            # --- Release accepted BEFORE the policy upgrade: pinned to policy v1 ---
             rel = runtime.create_release(
                 release_id="REL-DEMO-CA1831",
                 flight_no="CA1831",
                 aircraft_type="A320NEO",
                 dispatcher_id="DISP-PEK-07",
             )
+            self_bound_before = rel.bound_policy_version
             frame1 = build_sample_frame_dict(1, flight_no="CA1831", policy_version=rel.bound_policy_version)
             raw1 = b"\xef\xbb\xbf" + (json.dumps(frame1, ensure_ascii=False) + "\n").encode("utf-8")
 
             split_at = len(raw1) // 2
             res_part1 = runtime.ingest_chunk(rel.release_id, raw1[:split_at])
             res_part2 = runtime.ingest_chunk(rel.release_id, raw1[split_at:])
+            first_receipt = res_part2.committed[0]
 
             low_fuel = build_sample_frame_dict(
                 2, flight_no="CA1831", policy_version=rel.bound_policy_version, block_fuel_kg=6400.0
@@ -39,6 +42,7 @@ def run_demo() -> Dict[str, Any]:
             )
             res_mixed = runtime.ingest_chunk(rel.release_id, bad_then_good)
 
+            # --- Publish stricter v2. In-flight releases keep their v1 binding by default ---
             policy_v2, upgraded = runtime.publish_fuel_policy(
                 aircraft_type="A320NEO",
                 min_contingency_ratio=0.05,
@@ -47,28 +51,66 @@ def run_demo() -> Dict[str, Any]:
                 max_block_fuel_kg=19500.0,
                 min_runway_length_m=3000,
                 updated_by="weather_desk",
-                upgrade_active_releases=True,
             )
 
-            stale_frame = build_sample_frame_dict(3, flight_no="CA1831", policy_version=1)
+            in_flight_after_publish = runtime.store.get_release(rel.release_id)
+            # Same batch of flights keeps ingesting on the old rules: a v1 frame is still valid,
+            # and replaying an already-approved amendment returns the original receipt without a
+            # new dispatch record.
+            replay_v1 = (
+                json.dumps(frame1, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            res_replay = runtime.ingest_chunk(rel.release_id, replay_v1)
+
+            # --- A release accepted AFTER the upgrade is pinned to v2: sub-standard fuel blocked ---
+            rel_new = runtime.create_release(
+                release_id="REL-DEMO-CA2208",
+                flight_no="CA2208",
+                aircraft_type="A320NEO",
+                dispatcher_id="DISP-PEK-09",
+            )
+            new_bound = rel_new.bound_policy_version
+            insufficient = build_sample_frame_dict(
+                1, flight_no="CA2208", policy_version=new_bound, block_fuel_kg=8450.0
+            )
+            # v2 demands final_reserve>=1200 and margin>=350; the stock frame (1150 / ~485) fails.
+            res_new_reject = runtime.ingest_chunk(
+                rel_new.release_id,
+                (json.dumps(insufficient, ensure_ascii=False) + "\n").encode("utf-8"),
+            )
             valid_v2 = build_sample_frame_dict(
-                4,
-                flight_no="CA1831",
-                policy_version=policy_v2.policy_version,
+                2,
+                flight_no="CA2208",
+                policy_version=new_bound,
                 block_fuel_kg=8850.0,
                 alternate_icao="ZSPD",
                 alternate_name="上海浦东国际机场备降场",
             )
             valid_v2["leg_amendment"]["final_reserve_kg"] = 1260.0
-            stream_v2 = (
-                json.dumps(stale_frame, ensure_ascii=False)
-                + "\n"
-                + json.dumps(valid_v2, ensure_ascii=False)
-                + "\n"
-                + json.dumps(valid_v2, ensure_ascii=False)
-                + "\n"
-            ).encode("utf-8")
-            res_v2 = runtime.ingest_chunk(rel.release_id, stream_v2, is_eof=True)
+            res_new_accept = runtime.ingest_chunk(
+                rel_new.release_id,
+                (json.dumps(valid_v2, ensure_ascii=False) + "\n").encode("utf-8"),
+                is_eof=True,
+            )
+
+            # --- Explicit opt-in rebind of the old in-flight release: v1 frames now go stale ---
+            _, explicitly_upgraded = runtime.publish_fuel_policy(
+                aircraft_type="A320NEO",
+                min_contingency_ratio=0.05,
+                min_final_reserve_kg=1300.0,
+                min_extra_margin_kg=400.0,
+                max_block_fuel_kg=19500.0,
+                min_runway_length_m=3000,
+                updated_by="weather_desk",
+                upgrade_active_releases=True,
+            )
+            stale_frame = build_sample_frame_dict(3, flight_no="CA1831", policy_version=1)
+            res_stale = runtime.ingest_chunk(
+                rel.release_id,
+                (json.dumps(stale_frame, ensure_ascii=False) + "\n").encode("utf-8"),
+                is_eof=True,
+            )
+
             report = runtime.get_release_report(rel.release_id)
             return {
                 "command": "demo",
@@ -78,10 +120,20 @@ def run_demo() -> Dict[str, Any]:
                 "first_frame_committed": len(res_part2.committed),
                 "mixed_quarantined_codes": [q.code.value for q in res_mixed.quarantined],
                 "upgraded_policy_version": policy_v2.policy_version,
-                "upgraded_releases": upgraded,
-                "v2_committed_count": len(res_v2.committed),
-                "v2_idempotent_hits": sum(1 for c in res_v2.committed if c.idempotent_hit),
-                "v2_quarantined_codes": [q.code.value for q in res_v2.quarantined],
+                "auto_upgraded_releases": upgraded,
+                "in_flight_binding_unchanged": in_flight_after_publish.bound_policy_version == self_bound_before,
+                "replay_idempotent_hit": bool(res_replay.committed and res_replay.committed[0].idempotent_hit),
+                "replay_receipt_revision_matches": (
+                    bool(res_replay.committed)
+                    and res_replay.committed[0].release_revision == first_receipt.release_revision
+                ),
+                "new_release_bound_version": new_bound,
+                "new_release_rejected_codes": [q.code.value for q in res_new_reject.quarantined],
+                "new_release_committed": len(res_new_accept.committed),
+                "explicitly_upgraded_releases": explicitly_upgraded,
+                "stale_after_rebind_codes": [q.code.value for q in res_stale.quarantined],
+                "v2_idempotent_hits": sum(1 for c in res_replay.committed if c.idempotent_hit),
+                "v2_quarantined_codes": [q.code.value for q in res_stale.quarantined],
                 "total_committed_amendments": len(report["amendments"]),
                 "total_quarantined_frames": len(report["quarantined"]),
                 "final_byte_offset": report["release"]["last_byte_offset"],
